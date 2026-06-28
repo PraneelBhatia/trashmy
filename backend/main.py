@@ -20,7 +20,6 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware
-from llm_client import get_client, MODEL_FAST
 
 from db.connection import (init_pool, close_pool, run_migrations,
                            is_available as db_available, health_check as db_health_check)
@@ -34,14 +33,18 @@ from auth.auth_manager import (list_profiles as list_auth_profiles,
                                create_auth_profile)
 from auth.user_auth import router as user_auth_router
 from auth.stripe_webhook import router as stripe_webhook_router
-from pipeline import run_crawl, run_swarm, run_scoring_and_report, run_persist
+from pipeline import run_crawl, run_swarm, run_swarm_modal, run_scoring_and_report, run_persist
 from external_apis import run_all_external_apis, run_lite_external_checks
 from analysis_lite import should_run_external_apis, get_analysis_mode
+
+from pathlib import Path
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("trashmy")
 
-load_dotenv()
+_backend_dir = Path(__file__).resolve().parent
+load_dotenv(_backend_dir.parent / ".env")
+load_dotenv(_backend_dir / ".env")
 
 # ── Config ──────────────────────────────────────────────────────────
 
@@ -602,13 +605,13 @@ async def ws_pipeline(websocket: WebSocket, test_id: str):
         mode = test.get("mode", "standard")
         agent_count, max_steps = AUDIT_MODES.get(mode, AUDIT_MODES["standard"])
 
-        # Start crawl and swarm together so agents begin immediately after connect.
+        # Phase 1: Crawl first (one browser). Avoids 2x Chromium peak with swarm.
         test["status"] = "crawling"
         _log_event("info", f"[{test_id[:8]}] crawl started for {url} (mode={mode})")
-        crawl_task = asyncio.create_task(run_crawl(url, send))
+        crawl_data = await run_crawl(url, send)
+        test["crawl_data"] = crawl_data
+        _log_event("info", f"[{test_id[:8]}] crawl complete")
 
-        # External APIs also run in parallel with the live test.
-        # In lite mode, only free/local checks run (SSL, DNS, WHOIS, tech detection).
         analysis_mode = get_analysis_mode()
         if should_run_external_apis():
             ext_task = asyncio.create_task(run_all_external_apis(url))
@@ -617,20 +620,23 @@ async def ws_pipeline(websocket: WebSocket, test_id: str):
             ext_task = asyncio.create_task(run_lite_external_checks(url))
             _log_event("info", f"[{test_id[:8]}] external APIs: lite mode (free checks only)")
 
+        # Phase 2: Swarm (local browsers or Modal workers)
         test["status"] = "swarming"
-        _log_event("info", f"[{test_id[:8]}] swarming {agent_count} agents (mode={mode})")
-        swarm_task = asyncio.create_task(
-            run_swarm(
-                url, {}, agent_count, send,
+        execution = "modal" if USE_MODAL else "local"
+        _log_event("info", f"[{test_id[:8]}] swarming {agent_count} agents ({execution}, mode={mode})")
+        if USE_MODAL:
+            agent_results = await run_swarm_modal(
+                url, crawl_data, agent_count, send,
                 auth_profile=test.get("auth_profile"),
                 max_steps=max_steps,
             )
-        )
-
-        crawl_data, agent_results = await asyncio.gather(crawl_task, swarm_task)
-        test["crawl_data"] = crawl_data
+        else:
+            agent_results = await run_swarm(
+                url, crawl_data, agent_count, send,
+                auth_profile=test.get("auth_profile"),
+                max_steps=max_steps,
+            )
         test["agent_results"] = agent_results
-        _log_event("info", f"[{test_id[:8]}] crawl complete")
         _log_event("info", f"[{test_id[:8]}] swarming complete")
 
         # Collect external API results

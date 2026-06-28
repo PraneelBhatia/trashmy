@@ -1,16 +1,20 @@
-"""trashmy.tech — DSPy modules replacing raw Gemini API calls.
+"""trashmy.tech — DSPy modules for structured LLM outputs via Cerebras.
 
-All LLM interactions go through typed DSPy signatures for:
-- Structured, validated outputs (no manual JSON parsing)
-- Automatic retries on parse failures
-- Chain-of-thought reasoning for better accuracy
-- Grounded outputs tied to input data
+All text LLM interactions go through typed DSPy signatures.
+Vision (annotator) and embeddings remain on Gemini — see llm/gemini.py.
 """
 
-import os
 import dspy
 import pydantic
 from typing import Literal, Optional
+
+from llm.config import (
+    CEREBRAS_BASE_URL,
+    TaskRole,
+    cerebras_configured,
+    get_cerebras_api_key,
+    get_cerebras_model,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -18,34 +22,45 @@ from typing import Literal, Optional
 
 _configured = False
 
+
+def _build_cerebras_lm(role: TaskRole, *, max_tokens: int, temperature: float) -> dspy.LM:
+    api_key = get_cerebras_api_key()
+    if not api_key:
+        raise RuntimeError(
+            "CEREBRAS_API_KEY (or CEREBRAS_API_KEY2) is not set — required for text inference"
+        )
+    model = get_cerebras_model(role)
+    return dspy.LM(
+        model=f"openai/{model}",
+        api_key=api_key,
+        api_base=CEREBRAS_BASE_URL,
+        max_tokens=max_tokens,
+        temperature=temperature,
+    )
+
+
 def ensure_configured():
-    """Lazy-configure DSPy with Gemini. Called once on first use."""
+    """Lazy-configure DSPy with Cerebras fast model. Called once on first use."""
     global _configured
     if _configured:
         return
-    api_key = os.getenv("GEMINI_API_KEY", "")
-    model = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
-    lm = dspy.LM(
-        f"gemini/{model}",
-        api_key=api_key,
-        max_tokens=4000,
-        temperature=0.3,
-    )
+    if not cerebras_configured():
+        raise RuntimeError(
+            "CEREBRAS_API_KEY (or CEREBRAS_API_KEY2) is not set — required for text inference"
+        )
+    lm = _build_cerebras_lm(TaskRole.FAST, max_tokens=4000, temperature=0.3)
     dspy.configure(lm=lm, adapter=dspy.JSONAdapter())
     _configured = True
 
 
 def get_report_lm():
-    """Get a higher-token LM for report generation."""
-    api_key = os.getenv("GEMINI_API_KEY", "")
-    mode = os.getenv("ANALYSIS_MODE", "lite")
-    model = "gemini-2.0-flash" if mode == "lite" else os.getenv("GEMINI_MODEL_PRO", "gemini-2.0-flash")
-    return dspy.LM(
-        f"gemini/{model}",
-        api_key=api_key,
-        max_tokens=16000,
-        temperature=0.2,
-    )
+    """Higher-token Cerebras pro model for report generation."""
+    return _build_cerebras_lm(TaskRole.PRO, max_tokens=16000, temperature=0.2)
+
+
+def get_agent_lm():
+    """Low-latency model for per-step browser agent decisions."""
+    return _build_cerebras_lm(TaskRole.FAST, max_tokens=300, temperature=0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -283,18 +298,37 @@ class AgentDecision(dspy.Signature):
 
 _agent_decider = None
 
-def get_agent_decision(persona_context: str, page_state: str, step_info: str) -> dict:
-    """Get next agent action using DSPy."""
+def get_agent_decision(
+    persona_context: str,
+    page_state: str,
+    step_info: str,
+    *,
+    screenshot_b64: str | None = None,
+) -> dict:
+    """Get next agent action — Gemini 3.1 Flash Lite (multimodal) or Cerebras via DSPy."""
+    from llm.config import agent_uses_gemini
+
+    if agent_uses_gemini():
+        from llm.agent_decision import decide_with_gemini
+
+        return decide_with_gemini(
+            persona_context,
+            page_state,
+            step_info,
+            screenshot_b64=screenshot_b64,
+        )
+
     ensure_configured()
     global _agent_decider
     if _agent_decider is None:
         _agent_decider = dspy.Predict(AgentDecision)
 
-    result = _agent_decider(
-        persona_context=persona_context,
-        page_state=page_state,
-        step_info=step_info,
-    )
+    with dspy.context(lm=get_agent_lm()):
+        result = _agent_decider(
+            persona_context=persona_context,
+            page_state=page_state,
+            step_info=step_info,
+        )
 
     return {
         "action": result.action,

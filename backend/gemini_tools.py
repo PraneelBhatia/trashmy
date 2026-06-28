@@ -46,8 +46,8 @@ MODEL CHOICE
 ---------------------------------------------------------------------------
 
   Two models are available:
-    "pro"   → gemini-3-pro-preview   (default, slower but more capable)
-    "flash" → gemini-3-flash-preview (faster, good for simpler tasks)
+    "pro"   → gemini-3.1-flash-lite (default)
+    "flash" → gemini-3.1-flash-lite
 
   tools = GeminiTools(model="flash")   # use the faster model
 
@@ -102,8 +102,8 @@ class GeminiTools:
 
     # Available model aliases — pass "pro" or "flash" to __init__
     MODELS = {
-        "pro": "gemini-2.0-flash",          # all tasks use flash 3.0
-        "flash": "gemini-2.0-flash",      # faster, lighter
+        "pro": "gemini-3.1-flash-lite",
+        "flash": "gemini-3.1-flash-lite",
     }
 
     def __init__(self, api_key: Optional[str] = None, model: str = "pro"):

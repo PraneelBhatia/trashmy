@@ -12,6 +12,8 @@ import logging
 import os
 from typing import Optional
 
+from llm.gemini import embedding_model, get_embedding_client
+
 log = logging.getLogger("trashmy.embedding")
 
 _client = None
@@ -24,12 +26,10 @@ def _get_client():
         return _client
 
     try:
-        from llm_client import get_client
-        api_key = os.getenv("GEMINI_API_KEY")
-        if not api_key:
+        if not os.getenv("GEMINI_API_KEY"):
             log.warning("GEMINI_API_KEY not set -- embedding generation disabled")
             return None
-        _client = get_client()
+        _client = get_embedding_client()
         log.info("Gemini client initialised for embeddings")
         return _client
     except ImportError:
@@ -44,7 +44,10 @@ def _get_client():
 # Core embedding function
 # ---------------------------------------------------------------------------
 
-EMBEDDING_MODEL = "text-embedding-004"
+def _embedding_model() -> str:
+    return embedding_model()
+
+
 EMBEDDING_DIM = 768
 MAX_BATCH_SIZE = 2048
 
@@ -90,7 +93,7 @@ async def generate_embeddings(texts: list[str]) -> list[Optional[list[float]]]:
             try:
                 response = await asyncio.to_thread(
                     client.embeddings.create,
-                    model=EMBEDDING_MODEL,
+                    model=_embedding_model(),
                     input=cleaned,
                 )
                 for i, emb_obj in enumerate(response.data):

@@ -14,7 +14,13 @@ services:
         sync: false
       - key: HEADLESS
         value: "true"
-      - key: AGENT_COUNT
-        value: "30"
+      - key: USE_MODAL
+        value: "true"
       - key: NUM_BROWSERS
-        value: "5"
+        value: "1"
+      - key: BROWSER_CONCURRENCY
+        value: "2"
+      - key: SKIP_STEP_SCREENSHOTS
+        value: "true"
+      - key: AGENT_COUNT
+        value: "12"

@@ -25,6 +25,7 @@ from browser_utils import (
     inject_axe_and_audit,
     build_interaction_map,
 )
+from browser_config import chromium_launch_options
 from auth.stealth import apply_stealth
 
 
@@ -380,7 +381,7 @@ async def crawl_site(url: str, on_screenshot=None) -> dict:
 
     try:
         headless = os.getenv("HEADLESS", "true").lower() != "false"
-        browser = await playwright.chromium.launch(headless=headless)
+        browser = await playwright.chromium.launch(**chromium_launch_options(headless=headless))
     except Exception as exc:
         result["errors"].append(f"Failed to launch browser: {exc}")
         await _safe(playwright.stop())

@@ -23,3 +23,4 @@ passlib[bcrypt]>=1.7.4
 stripe>=8.0.0
 # LLM framework
 dspy>=3.0.0
+cerebras_cloud_sdk>=1.0.0

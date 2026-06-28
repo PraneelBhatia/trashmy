@@ -1,0 +1,58 @@
+# Build backend image and deploy to Cloud Run.
+#
+# Trigger: gcloud builds submit --config deploy/gcp/cloudbuild.yaml .
+# Requires: Artifact Registry repo "trashmytech" in $_REGION
+
+substitutions:
+  _REGION: us-central1
+  _SERVICE: trashmytech-api
+  _MEMORY: 4Gi
+  _CPU: "2"
+  _TIMEOUT: "3600"
+  _CONCURRENCY: "4"
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/trashmytech/api:$SHORT_SHA
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/trashmytech/api:latest
+      - -f
+      - backend/Dockerfile
+      - backend
+
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - --all-tags
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/trashmytech/api
+
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/trashmytech/api:$SHORT_SHA
+      - --region=${_REGION}
+      - --platform=managed
+      - --memory=${_MEMORY}
+      - --cpu=${_CPU}
+      - --timeout=${_TIMEOUT}
+      - --concurrency=${_CONCURRENCY}
+      - --min-instances=0
+      - --max-instances=3
+      - --session-affinity
+      - --allow-unauthenticated
+      - --port=8000
+      - --set-secrets=GEMINI_API_KEY=gemini-api-key:latest,CEREBRAS_API_KEY=cerebras-api-key:latest,DATABASE_URL=database-url:latest,REDIS_URL=redis-url:latest
+      - --set-env-vars=HEADLESS=true,USE_MODAL=false,NUM_BROWSERS=1,BROWSER_CONCURRENCY=2,SKIP_STEP_SCREENSHOTS=true,AGENT_COUNT=12,ANALYSIS_MODE=lite,GEMINI_VISION_MODEL=gemini-3.1-flash-lite
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/trashmytech/api:$SHORT_SHA
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/trashmytech/api:latest
+
+options:
+  logging: CLOUD_LOGGING_ONLY

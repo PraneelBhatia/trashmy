@@ -21,6 +21,13 @@ from crawler import crawl_site
 from personas import sample_personas
 from agent import run_agent_local
 from annotator import annotate_screenshot
+from browser_config import chromium_launch_options
+from worker_config import (
+    browser_concurrency,
+    modal_concurrency,
+    num_browsers,
+    skip_step_screenshots,
+)
 from external_apis import run_all_external_apis, run_lite_external_checks
 from analysis_lite import should_run_external_apis, get_analysis_mode
 from scoring import calculate_scores
@@ -69,6 +76,80 @@ async def run_crawl(url: str, send: Send) -> dict:
     return crawl_data
 
 
+def _build_site_context(crawl_data: dict, auth_profile: str | None, workflow_data: dict | None) -> dict:
+    seo = crawl_data.get("seo", {})
+    site_context = {
+        "page_title": crawl_data.get("title", ""),
+        "links_count": len(crawl_data.get("links", [])),
+        "forms_count": len(crawl_data.get("forms", [])),
+        "has_h1": seo.get("has_h1", False),
+        "auth_profile": auth_profile,
+    }
+    if workflow_data and isinstance(workflow_data.get("workflow_steps"), list):
+        site_context["workflow_steps"] = workflow_data["workflow_steps"]
+    return site_context
+
+
+async def run_swarm_modal(
+    url: str,
+    crawl_data: dict,
+    agent_count: int,
+    send: Send,
+    auth_profile: str | None = None,
+    max_steps: int = 8,
+    workflow_data: dict | None = None,
+) -> list[dict]:
+    """Run personas on Modal. API process stays browser-free (~256MB)."""
+    from modal_agent import run_agent_remote
+
+    personas = sample_personas(agent_count, url=url)
+    site_context = _build_site_context(crawl_data, auth_profile, workflow_data)
+    concurrency = modal_concurrency()
+
+    await send({
+        "phase": "swarming", "status": "started",
+        "agent_count": len(personas),
+        "execution": "modal",
+        "personas": [
+            {"id": p["id"], "name": p["name"], "age": p["age"],
+             "category": p["category"], "description": p["description"]}
+            for p in personas
+        ],
+    })
+
+    sem = asyncio.Semaphore(concurrency)
+    final_results: list[dict | None] = [None] * len(personas)
+
+    async def _run_one(idx: int, persona: dict) -> None:
+        await send({
+            "phase": "swarming", "agent_id": persona["id"],
+            "persona_name": persona["name"], "persona_age": persona["age"],
+            "persona_category": persona["category"],
+            "persona_description": persona["description"], "status": "running",
+        })
+        async with sem:
+            try:
+                result = await asyncio.to_thread(
+                    run_agent_remote, url, persona, site_context,
+                )
+            except Exception as exc:
+                log.error("Modal agent %s failed: %s", persona["name"], str(exc)[:150])
+                result = _make_error_result(persona, exc)
+        processed = await _stream_agent_result(result, persona, send, url)
+        final_results[idx] = processed
+
+    await asyncio.gather(*(_run_one(i, p) for i, p in enumerate(personas)), return_exceptions=True)
+
+    for i in range(len(final_results)):
+        if final_results[i] is None:
+            final_results[i] = await _stream_agent_result(
+                _make_error_result(personas[i], Exception("Modal agent failed silently")),
+                personas[i], send, url,
+            )
+
+    return [r for r in final_results if r is not None]
+
+
 # ── Phase 2: Swarm ──────────────────────────────────────────────────
 
 async def run_swarm(
@@ -84,12 +165,19 @@ async def run_swarm(
     from playwright.async_api import async_playwright as pw_start
 
     personas = sample_personas(agent_count, url=url)
-    num_browsers = min(int(os.getenv("NUM_BROWSERS", "5")), len(personas))
+    browser_count = num_browsers(len(personas))
+    agent_concurrency = browser_concurrency()
     headed = os.getenv("HEADLESS", "true").lower() == "false"
+
+    log.info(
+        "Local swarm: %d personas, %d browsers, concurrency=%d",
+        len(personas), browser_count, agent_concurrency,
+    )
 
     await send({
         "phase": "swarming", "status": "started",
         "agent_count": len(personas),
+        "execution": "local",
         "personas": [
             {"id": p["id"], "name": p["name"], "age": p["age"],
              "category": p["category"], "description": p["description"]}
@@ -111,26 +199,26 @@ async def run_swarm(
         })
 
     # Build site context for agents
-    seo = crawl_data.get("seo", {})
-    site_context = {
-        "page_title": crawl_data.get("title", ""),
-        "links_count": len(crawl_data.get("links", [])),
-        "forms_count": len(crawl_data.get("forms", [])),
-        "has_h1": seo.get("has_h1", False),
-        "auth_profile": auth_profile,
-    }
+    site_context = _build_site_context(crawl_data, auth_profile, workflow_data)
 
-    # Inject workflow steps so agents follow the detected primary workflow
-    if workflow_data and isinstance(workflow_data.get("workflow_steps"), list):
-        site_context["workflow_steps"] = workflow_data["workflow_steps"]
-
-    # Screenshot streaming via async queue
-    screenshot_queue: asyncio.Queue = asyncio.Queue()
+    # Screenshot streaming via async queue (optional, saves RAM when disabled)
+    screenshot_queue: asyncio.Queue | None = None if skip_step_screenshots() else asyncio.Queue()
 
     async def on_screenshot(agent_id, step_num, b64):
-        await screenshot_queue.put((agent_id, step_num, b64))
+        if screenshot_queue is not None:
+            await screenshot_queue.put((agent_id, step_num, b64))
+
+    async def on_step_update(agent_id, step_data):
+        await send({
+            "phase": "swarming",
+            "type": "step",
+            "agent_id": agent_id,
+            "step": step_data,
+        })
 
     async def screenshot_sender():
+        if screenshot_queue is None:
+            return
         while True:
             item = await screenshot_queue.get()
             if item is None:
@@ -143,34 +231,37 @@ async def run_swarm(
 
     sender_task = asyncio.create_task(screenshot_sender())
 
-    # Launch all browsers in parallel
+    # One Chromium process; contexts are bounded by agent_concurrency semaphore
     pw = await pw_start().start()
     browsers = await asyncio.gather(*(
-        pw.chromium.launch(headless=not headed, slow_mo=80 if headed else 0)
-        for _ in range(num_browsers)
+        pw.chromium.launch(
+            **chromium_launch_options(headless=not headed, slow_mo=80 if headed else 0)
+        )
+        for _ in range(browser_count)
     ))
 
-    # Distribute personas round-robin across browsers
-    assignments: list[list[tuple[int, dict]]] = [[] for _ in range(num_browsers)]
+    assignments: list[list[tuple[int, dict]]] = [[] for _ in range(browser_count)]
     for i, persona in enumerate(personas):
-        assignments[i % num_browsers].append((i, persona))
+        assignments[i % browser_count].append((i, persona))
 
     final_results: list[dict | None] = [None] * len(personas)
     results_lock = asyncio.Lock()
+    agent_sem = asyncio.Semaphore(agent_concurrency)
 
     async def _run_agent(idx: int, persona: dict, browser, slot: int):
-        # Small stagger within each browser group to avoid thundering herd
         await asyncio.sleep(slot * 0.15)
-        try:
-            result = await run_agent_local(
-                url, persona, site_context,
-                on_step_screenshot=on_screenshot,
-                shared_browser=browser,
-                max_steps=max_steps,
-            )
-        except Exception as exc:
-            log.error("Agent %s crashed: %s", persona["name"], str(exc)[:150])
-            result = _make_error_result(persona, exc)
+        async with agent_sem:
+            try:
+                result = await run_agent_local(
+                    url, persona, site_context,
+                    on_step_screenshot=on_screenshot if screenshot_queue else None,
+                    on_step_update=on_step_update,
+                    shared_browser=browser,
+                    max_steps=max_steps,
+                )
+            except Exception as exc:
+                log.error("Agent %s crashed: %s", persona["name"], str(exc)[:150])
+                result = _make_error_result(persona, exc)
 
         processed = await _stream_agent_result(result, persona, send, url)
         async with results_lock:
@@ -185,7 +276,7 @@ async def run_swarm(
         )
 
     # All browser groups run fully in parallel
-    await asyncio.gather(*(_run_browser_group(bi) for bi in range(num_browsers)),
+    await asyncio.gather(*(_run_browser_group(bi) for bi in range(browser_count)),
                          return_exceptions=True)
 
     # Fill failed slots
@@ -206,7 +297,8 @@ async def run_swarm(
         await pw.stop()
     except Exception:
         pass
-    await screenshot_queue.put(None)
+    if screenshot_queue is not None:
+        await screenshot_queue.put(None)
     await sender_task
 
     return [r for r in final_results if r is not None]
@@ -372,9 +464,8 @@ async def run_scoring_and_report(
     try:
         import json as _json
 
-        # 1. Emotional journey scores for each agent result
-        emotional_journeys: dict[str, dict] = {}
-        for ar in agent_results:
+        # 1. Emotional journey scores for each agent result (parallel)
+        async def _score_ej(ar: dict) -> tuple[str, dict]:
             persona = ar.get("persona", {})
             pid = persona.get("id", ar.get("agent_id", ""))
             steps = ar.get("steps") or ar.get("actions") or []
@@ -395,18 +486,20 @@ async def run_scoring_and_report(
                     persona.get("description", ""),
                     transcript,
                 )
-                emotional_journeys[pid] = ej
+                return pid, ej
             except Exception as exc:
                 log.warning("Emotional journey failed for %s: %s", pid, exc)
-                emotional_journeys[pid] = {"stages": [], "overall_sentiment": "unavailable"}
+                return pid, {"stages": [], "overall_sentiment": "unavailable"}
+
+        ej_results = await asyncio.gather(*(_score_ej(ar) for ar in agent_results))
+        emotional_journeys = dict(ej_results)
         report["emotional_journeys"] = emotional_journeys
 
-        # 2. User voice for each persona verdict
-        user_voices: dict[str, dict] = {}
+        # 2. User voice for each persona verdict (parallel)
         persona_verdicts = report.get("narrative", {}).get("persona_verdicts", [])
-        for pv in persona_verdicts:
+
+        async def _gen_voice(pv: dict) -> tuple[str, dict]:
             pid = pv.get("persona_id", "")
-            # Build session summary from the verdict narrative and issues
             session_summary_parts = []
             if pv.get("narrative"):
                 session_summary_parts.append(pv["narrative"])
@@ -427,10 +520,13 @@ async def run_scoring_and_report(
                     session_summary,
                     outcome,
                 )
-                user_voices[pid] = uv
+                return pid, uv
             except Exception as exc:
                 log.warning("User voice failed for %s: %s", pid, exc)
-                user_voices[pid] = {"verbatim_feedback": "unavailable", "one_word_feeling": "unknown"}
+                return pid, {"verbatim_feedback": "unavailable", "one_word_feeling": "unknown"}
+
+        voice_results = await asyncio.gather(*(_gen_voice(pv) for pv in persona_verdicts))
+        user_voices = dict(voice_results)
         report["user_voices"] = user_voices
 
         # 3. The One Thing

@@ -10,17 +10,17 @@ import os
 import asyncio
 import traceback
 
-from llm_client import get_client, MODEL_PRO, MODEL_FAST
+from llm.config import cerebras_configured
 
 from annotator import annotate_overview_screenshot
 
 log = logging.getLogger("trashmy.report")
 
 # ---------------------------------------------------------------------------
-# Model strategy — Gemini for everything
+# Model strategy — Cerebras via DSPy for narrative; Gemini vision is separate
 # ---------------------------------------------------------------------------
-REPORT_MODEL = MODEL_PRO
-ANNOTATION_MODEL = MODEL_FAST
+REPORT_MODEL = "cerebras-pro"
+ANNOTATION_MODEL = "gemini-vision"
 
 # ---------------------------------------------------------------------------
 # System prompt — concise, clinical, calibrated
@@ -613,9 +613,8 @@ async def generate_report(
     }
 
     try:
-        api_key = os.environ.get("GEMINI_API_KEY")
-        if not api_key:
-            report["error"] = "GEMINI_API_KEY not set"
+        if not cerebras_configured():
+            report["error"] = "CEREBRAS_API_KEY (or CEREBRAS_API_KEY2) not set"
             return report
 
         # Use DSPy for structured, grounded narrative generation
@@ -770,10 +769,6 @@ def _fallback_narrative(crawl_data, sessions, real_findings, tool_limitations):
 
 async def generate_fix_prompt(report: dict, url: str) -> str:
     """Generate a copy-paste prompt for ChatGPT/Claude to fix the issues found."""
-    from llm_client import get_client
-
-    client = get_client()
-
     score = report.get("score", {}).get("overall", "?")
     narrative = report.get("narrative", {})
     top_issues = narrative.get("top_issues", [])

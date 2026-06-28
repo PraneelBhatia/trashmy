@@ -17,9 +17,10 @@ import base64
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
 
-from llm_client import get_client, MODEL_FAST
+from llm.gemini import get_vision_client, vision_model
+from llm.config import get_annotation_delay_s, gemini_configured
 
-ANNOTATION_MODEL = MODEL_FAST
+ANNOTATION_MODEL = vision_model()
 
 ANNOTATION_PROMPT = """You are a UX auditor annotating a screenshot of a website.
 
@@ -78,7 +79,7 @@ _annotation_semaphore = asyncio.Semaphore(1)
 
 
 def _get_client():
-    return get_client()
+    return get_vision_client()
 
 
 def _load_font(size: int):
@@ -210,6 +211,10 @@ async def annotate_screenshot(
     if not real_findings:
         return screenshot_b64
 
+    if not gemini_configured():
+        return screenshot_b64
+
+    delay_s = get_annotation_delay_s()
     img_bytes = base64.b64decode(screenshot_b64)
     img = Image.open(BytesIO(img_bytes))
 
@@ -258,8 +263,8 @@ async def annotate_screenshot(
             if not isinstance(annotations, list):
                 return screenshot_b64
 
-            # Rate limit
-            await asyncio.sleep(2)
+            if delay_s > 0:
+                await asyncio.sleep(delay_s)
 
         except Exception as e:
             print(f"Annotation failed: {e}")

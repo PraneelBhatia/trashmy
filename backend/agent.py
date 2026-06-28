@@ -1,4 +1,4 @@
-"""trashmy.tech — AI agent engine using Gemini for browser-based user testing."""
+"""trashmy.tech — AI agent engine using Gemini Flash Lite or Cerebras for browser testing."""
 
 import base64
 import hashlib
@@ -11,6 +11,7 @@ import time
 import traceback
 
 from personas import ADVERSARIAL_INPUTS
+from browser_config import chromium_launch_options
 
 logger = logging.getLogger(__name__)
 
@@ -207,25 +208,50 @@ def _format_elements(elements: list[dict]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Gemini LLM call
+# LLM decision (Cerebras via DSPy)
 # ---------------------------------------------------------------------------
 
-async def _ask_llm(model, system_prompt: str, user_prompt: str,
-                   recent_actions: list[dict] | None = None) -> dict:
-    """Call Gemini and parse JSON response.
+_ACTION_ALIASES = {
+    "go_back": "back",
+    "press_tab": "tab",
+}
 
-    *recent_actions* is an optional list of the last 2-3 action records so the
-    LLM has context about what it already tried (prevents repetition).
-    """
-    # Build a context section from recent actions
+
+def normalize_action(decision: dict) -> dict:
+    """Map DSPy action names to Playwright executor names."""
+    action = decision.get("action", "stuck")
+    decision["action"] = _ACTION_ALIASES.get(action, action)
+
+    if decision["action"] == "navigate":
+        url = (decision.get("value") or decision.get("target") or "").strip()
+        if url:
+            decision["target"] = url
+
+    if decision["action"] == "scroll" and not decision.get("target"):
+        direction = (decision.get("value") or "down").lower()
+        decision["target"] = "up" if direction == "up" else "down"
+
+    return decision
+
+
+async def _ask_llm(
+    persona_context: str,
+    page_state: str,
+    step_info: str,
+    recent_actions: list[dict] | None = None,
+    screenshot_b64: str | None = None,
+) -> dict:
+    """Call Gemini Flash Lite (multimodal) or Cerebras (via DSPy) for the next browser action."""
+    from dspy_modules import get_agent_decision
+
     history_section = ""
     if recent_actions:
         history_lines = []
         for rec in recent_actions[-3:]:
             status = "OK" if rec.get("executed") else f"FAILED ({rec.get('error', 'unknown')})"
             history_lines.append(
-                f"  - {rec.get('action','?')} target=\"{rec.get('target','')}\" "
-                f"value=\"{rec.get('value','')}\" => {status}"
+                f"  - {rec.get('action', '?')} target=\"{rec.get('target', '')}\" "
+                f"value=\"{rec.get('value', '')}\" => {status}"
             )
         history_section = (
             "\n\nYOUR RECENT ACTIONS (do NOT repeat failed ones):\n"
@@ -233,25 +259,17 @@ async def _ask_llm(model, system_prompt: str, user_prompt: str,
         )
 
     try:
-        full_prompt = system_prompt + "\n\n" + user_prompt + history_section
-        response = await asyncio.wait_for(
+        decision = await asyncio.wait_for(
             asyncio.to_thread(
-                model.generate_content,
-                full_prompt,
-                generation_config={"temperature": 0, "max_output_tokens": 300},
+                get_agent_decision,
+                persona_context,
+                page_state + history_section,
+                step_info,
+                screenshot_b64=screenshot_b64,
             ),
-            timeout=30,
+            timeout=45,
         )
-        raw = response.text.strip()
-        # Strip markdown fences if present
-        if raw.startswith("```"):
-            raw = raw.split("\n", 1)[-1]
-            if raw.endswith("```"):
-                raw = raw[:-3]
-            raw = raw.strip()
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return {"action": "stuck", "target": "", "value": "", "reasoning": "LLM returned invalid JSON"}
+        return normalize_action(decision)
     except asyncio.TimeoutError:
         return {"action": "stuck", "target": "", "value": "", "reasoning": "LLM request timed out"}
     except Exception as e:
@@ -355,6 +373,20 @@ async def _execute_action(page, decision: dict, persona: dict, elements: list[di
             await page.go_back(timeout=10000)
             await asyncio.sleep(0.5)
 
+        elif action == "navigate":
+            dest = (target or value or "").strip()
+            if dest.startswith("http://") or dest.startswith("https://"):
+                await page.goto(dest, wait_until="domcontentloaded", timeout=30000)
+                await asyncio.sleep(0.5)
+            else:
+                handle = await _find_element(page, dest, elements)
+                if handle:
+                    await asyncio.sleep(click_delay)
+                    await handle.click(timeout=5000)
+                else:
+                    result["executed"] = False
+                    result["error"] = f"Navigation target not found: {dest}"
+
         elif action == "tab":
             await page.keyboard.press("Tab")
             await asyncio.sleep(0.2)
@@ -376,9 +408,9 @@ async def _execute_action(page, decision: dict, persona: dict, elements: list[di
 # Core agent loop
 # ---------------------------------------------------------------------------
 
-async def _agent_loop(url: str, persona: dict, site_context: dict, model,
+async def _agent_loop(url: str, persona: dict, site_context: dict,
                       max_steps: int = 8, shared_browser=None,
-                      on_step_screenshot=None) -> dict:
+                      on_step_screenshot=None, on_step_update=None) -> dict:
     from playwright.async_api import async_playwright
 
     session_start = time.time()
@@ -434,7 +466,9 @@ async def _agent_loop(url: str, persona: dict, site_context: dict, model,
         else:
             _own_pw = await async_playwright().start()
             browser = await _own_pw.chromium.launch(
-                headless=os.getenv("HEADLESS", "true").lower() != "false"
+                **chromium_launch_options(
+                    headless=os.getenv("HEADLESS", "true").lower() != "false",
+                )
             )
             _own_browser = browser
         context = await browser.new_context(
@@ -483,9 +517,22 @@ async def _agent_loop(url: str, persona: dict, site_context: dict, model,
                 f"{workflow_hint}"
             )
 
-            # Pass recent action history so the LLM has context (Problem 2)
-            decision = await _ask_llm(model, system_prompt, user_prompt,
-                                      recent_actions=actions_log[-3:] if actions_log else None)
+            persona_context = system_prompt
+
+            screenshot_b64: str | None = None
+            try:
+                ss_bytes = await page.screenshot(type="jpeg", quality=45)
+                screenshot_b64 = base64.b64encode(ss_bytes).decode()
+            except Exception as ss_err:
+                logger.debug("Pre-decision screenshot failed step %d: %s", step + 1, ss_err)
+
+            decision = await _ask_llm(
+                persona_context,
+                user_prompt,
+                f"Step {step + 1} of {max_steps}",
+                recent_actions=actions_log[-3:] if actions_log else None,
+                screenshot_b64=screenshot_b64,
+            )
 
             # Problem 2: If we failed 2x in a row on the same target, force
             # the agent to try something different (scroll or pick another element)
@@ -570,6 +617,21 @@ async def _agent_loop(url: str, persona: dict, site_context: dict, model,
 
             actions_log.append(action_record)
 
+            if on_step_update:
+                try:
+                    await on_step_update(
+                        persona["id"],
+                        {
+                            "step": step + 1,
+                            "action": decision.get("action", ""),
+                            "target": (decision.get("target") or "")[:80],
+                            "result": (decision.get("reasoning") or exec_result.get("error") or "")[:120],
+                            "executed": exec_result.get("executed", False),
+                        },
+                    )
+                except Exception:
+                    pass
+
             if decision["action"] == "done":
                 task_completed = True
                 break
@@ -630,21 +692,25 @@ def _make_result(persona, actions, errors, dead_ends, completed, start_time, con
 # ---------------------------------------------------------------------------
 
 async def run_agent_local(url: str, persona: dict, site_context: dict,
-                          on_step_screenshot=None, shared_browser=None,
+                          on_step_screenshot=None, on_step_update=None,
+                          shared_browser=None,
                           max_steps: int = 8) -> dict:
-    """Run a single persona test locally using Gemini."""
-    import google.generativeai as genai
+    """Run a single persona test locally."""
+    from llm.config import agent_inference_ready
 
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        return _make_result(persona, [], ["GEMINI_API_KEY not set"], [], False, time.time(), [], url, 0)
+    if not agent_inference_ready():
+        return _make_result(
+            persona, [], ["GEMINI_API_KEY or CEREBRAS_API_KEY not set for agent decisions"],
+            [], False, time.time(), [], url, 0,
+        )
 
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel("gemini-2.0-flash")
-    return await _agent_loop(url, persona, site_context, model,
-                             max_steps=max_steps,
-                             shared_browser=shared_browser,
-                             on_step_screenshot=on_step_screenshot)
+    return await _agent_loop(
+        url, persona, site_context,
+        max_steps=max_steps,
+        shared_browser=shared_browser,
+        on_step_screenshot=on_step_screenshot,
+        on_step_update=on_step_update,
+    )
 
 
 async def run_swarm_local(url: str, personas: list[dict], site_context: dict) -> list[dict]:
